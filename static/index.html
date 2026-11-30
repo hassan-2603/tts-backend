@@ -1511,6 +1511,20 @@ async function openOverviewPositionsModal(kind){
       } catch(e){ return esc(d); }
     };
 
+    const totalPtsCents = isRealized
+      ? rows.reduce((acc, r) => {
+          const isClosed = Number(r.netqty || 0) === 0;
+          if(isClosed && r.points !== null && r.points !== undefined && !isNaN(Number(r.points))){
+            acc.sum += Math.round(Number(r.points) * 100);
+            acc.count += 1;
+          }
+          return acc;
+        }, { sum: 0, count: 0 })
+      : { sum: 0, count: 0 };
+    const totalPts = totalPtsCents.sum / 100;
+    const totalPtsCls = totalPtsCents.count > 0 ? (totalPts > 0 ? 'pos' : (totalPts < 0 ? 'neg' : '')) : '';
+    const totalPtsTxt = totalPtsCents.count > 0 ? ((totalPts > 0 ? '+' : '') + totalPts.toFixed(2)) : '';
+
     const tableHtml = rows.length ? `
       <div class="tbl-wrap" style="max-height:460px;overflow:auto">
         <table>
@@ -1568,7 +1582,12 @@ async function openOverviewPositionsModal(kind){
           </tbody>
           <tfoot>
             <tr style="border-top:2px solid var(--line);font-weight:700;background:var(--panel)">
-              <td colspan="${(isAll ? 6 : 5) + (isRealized ? 1 : 0)}" style="text-align:right">Total (${rows.length} position${rows.length === 1 ? '' : 's'})</td>
+              ${isRealized
+                ? `<td colspan="${isAll ? 5 : 4}" style="text-align:right">Total (${rows.length} position${rows.length === 1 ? '' : 's'})</td>
+                   <td class="n mono ${totalPtsCls}" style="font-size:13px">${totalPtsCents.count > 0 ? `<div>${totalPtsTxt}</div><div class="muted" style="font-size:10px;font-weight:500">Total (points)</div>` : ''}</td>
+                   <td></td>`
+                : `<td colspan="${isAll ? 6 : 5}" style="text-align:right">Total (${rows.length} position${rows.length === 1 ? '' : 's'})</td>`
+              }
               <td class="n mono ${totalPnl > 0 ? 'pos' : (totalPnl < 0 ? 'neg' : '')}" style="font-size:13.5px">${esc(fmtInrExact(totalPnl.toFixed(2)))}</td>
             </tr>
           </tfoot>

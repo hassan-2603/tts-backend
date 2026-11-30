@@ -1521,6 +1521,7 @@ async function openOverviewPositionsModal(kind){
               <th>Instrument &amp; Expiry</th>
               <th class="n">Quantity</th>
               <th class="n">Act Avg</th>
+              ${isRealized ? '<th class="n">Points</th>' : ''}
               <th class="n">LTP</th>
               <th class="n">P&amp;L</th>
             </tr>
@@ -1537,6 +1538,10 @@ async function openOverviewPositionsModal(kind){
               const avgSub = (isRealized && netVal === 0 && r.buy_avg !== null && r.sell_avg !== null)
                 ? `<div class="muted" style="font-size:10.5px">B ${Number(r.buy_avg).toFixed(2)} / S ${Number(r.sell_avg).toFixed(2)}</div>`
                 : '';
+              const hasPts = isRealized && netVal === 0 && r.points !== null && r.points !== undefined && !isNaN(Number(r.points));
+              const ptsNum = hasPts ? Number(r.points) : null;
+              const ptsCls = hasPts ? (ptsNum > 0 ? 'pos' : (ptsNum < 0 ? 'neg' : '')) : '';
+              const ptsTxt = hasPts ? ((ptsNum > 0 ? '+' : '') + ptsNum.toFixed(2)) : '';
               return `<tr>
                 ${isAll ? `<td style="white-space:nowrap"><b>${esc(r.account_name || r.account_id)}</b></td>` : ''}
                 <td>
@@ -1555,6 +1560,7 @@ async function openOverviewPositionsModal(kind){
                   <div>${fmtPx(r.act_avg)}</div>
                   ${avgSub}
                 </td>
+                ${isRealized ? `<td class="n mono ${ptsCls}" style="font-weight:600">${ptsTxt}</td>` : ''}
                 <td class="n mono">${fmtPx(r.lp)}</td>
                 <td class="n mono ${pCls}" style="font-weight:700">${esc(fmtInrExact(pVal.toFixed(2)))}</td>
               </tr>`;
@@ -1562,7 +1568,7 @@ async function openOverviewPositionsModal(kind){
           </tbody>
           <tfoot>
             <tr style="border-top:2px solid var(--line);font-weight:700;background:var(--panel)">
-              <td colspan="${isAll ? 6 : 5}" style="text-align:right">Total (${rows.length} position${rows.length === 1 ? '' : 's'})</td>
+              <td colspan="${(isAll ? 6 : 5) + (isRealized ? 1 : 0)}" style="text-align:right">Total (${rows.length} position${rows.length === 1 ? '' : 's'})</td>
               <td class="n mono ${totalPnl > 0 ? 'pos' : (totalPnl < 0 ? 'neg' : '')}" style="font-size:13.5px">${esc(fmtInrExact(totalPnl.toFixed(2)))}</td>
             </tr>
           </tfoot>

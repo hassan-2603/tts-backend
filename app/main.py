@@ -2279,12 +2279,13 @@ def _build_position_breakdown_item(
         _to_dec_opt(row.get("totbuyavgprc"))
         or _to_dec_opt(row.get("daybuyavgprc"))
         or _to_dec_opt(row.get("cfbuyavgprc"))
-        or upldprc
+        or (upldprc if cfbuyqty > Decimal("0") else None)
     )
     sell_avg = (
         _to_dec_opt(row.get("totsellavgprc"))
         or _to_dec_opt(row.get("daysellavgprc"))
         or _to_dec_opt(row.get("cfsellavgprc"))
+        or (upldprc if cfsellqty > Decimal("0") else None)
     )
 
     if netqty != Decimal("0"):
@@ -2310,6 +2311,17 @@ def _build_position_breakdown_item(
     qty_display = netqty if kind == "unrealized" else (booked_qty if booked_qty > 0 else netqty)
     pnl_val = open_mtm if kind == "unrealized" else booked_pnl
 
+    # Points = (sell - buy) ONLY for closed positions (netqty == 0) when both sell & buy averages are known
+    points_dec: Optional[Decimal] = None
+    if (
+        netqty == Decimal("0")
+        and sell_avg is not None
+        and buy_avg is not None
+        and sell_avg > Decimal("0")
+        and buy_avg > Decimal("0")
+    ):
+        points_dec = engine._q2(sell_avg - buy_avg)
+
     return {
         "account_id": acc_id,
         "account_name": acc_name,
@@ -2325,6 +2337,7 @@ def _build_position_breakdown_item(
         "act_avg": float(engine._q2(act_avg)) if act_avg is not None else 0.0,
         "buy_avg": float(engine._q2(buy_avg)) if buy_avg is not None else None,
         "sell_avg": float(engine._q2(sell_avg)) if sell_avg is not None else None,
+        "points": float(points_dec) if points_dec is not None else None,
         "lp": float(engine._q2(lp)) if lp is not None else None,
         "pnl": float(engine._q2(pnl_val)),
         "booked_pnl": float(engine._q2(booked_pnl)),
@@ -2391,6 +2404,16 @@ async def get_overview_positions_breakdown(
             qty_v = float(t.get("qty") or (float(t.get("lots") or 0) * float(t.get("lotSize") or 1)))
             if str(t.get("side") or "").upper() == "SELL" and kind_norm == "unrealized":
                 qty_v = -abs(qty_v)
+            h_entry = _to_dec_opt(t.get("entry"))
+            h_exit = _to_dec_opt(t.get("exit"))
+            h_side = str(t.get("side") or "BUY").upper()
+            h_buy = h_entry if h_side == "BUY" else h_exit
+            h_sell = h_exit if h_side == "BUY" else h_entry
+            h_pts = (
+                engine._q2(h_sell - h_buy)
+                if (not is_open and h_buy is not None and h_sell is not None and h_buy > Decimal("0") and h_sell > Decimal("0"))
+                else None
+            )
             rows_out.append({
                 "account_id": t.get("account") or "",
                 "account_name": acc_name_map.get(t.get("account") or "", t.get("account") or ""),
@@ -2404,8 +2427,9 @@ async def get_overview_positions_breakdown(
                 "netqty": qty_v if is_open else 0.0,
                 "booked_qty": 0.0 if is_open else qty_v,
                 "act_avg": float(t.get("entry") or 0.0),
-                "buy_avg": float(t.get("entry") or 0.0),
-                "sell_avg": float(t.get("exit") or 0.0),
+                "buy_avg": float(engine._q2(h_buy)) if h_buy is not None else None,
+                "sell_avg": float(engine._q2(h_sell)) if h_sell is not None else None,
+                "points": float(h_pts) if h_pts is not None else None,
                 "lp": float(t.get("exit") or 0.0),
                 "pnl": float(engine._q2(p_val)),
                 "booked_pnl": 0.0 if is_open else float(engine._q2(p_val)),

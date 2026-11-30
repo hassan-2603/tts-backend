@@ -6,7 +6,7 @@ collections directly to structured relational tables and optimized queries.
 import json
 import logging
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple, Union
 from sqlalchemy import select, delete as sa_delete, update as sa_update, insert as sa_insert, func
@@ -1641,7 +1641,7 @@ class Store:
                     "flqty": str(f.qty),
                     "flprc": str(f.price),
                     "ls": str(f.lot_size),
-                    "fltm": f.fill_time.strftime("%d-%m-%Y %H:%M:%S") if f.fill_time else "",
+                    "fltm": (f.fill_time.astimezone(timezone(timedelta(hours=5, minutes=30))) if f.fill_time.tzinfo else f.fill_time).strftime("%d-%m-%Y %H:%M:%S") if f.fill_time else "",
                     "ordersource": f.order_source,
                     "remarks": f.remarks,
                 }
@@ -1654,11 +1654,13 @@ class Store:
             for fid, f in items:
                 stmt = select(Fill).where(Fill.id == fid)
                 row = (await session.execute(stmt)).scalar_one_or_none()
+                _ist = timezone(timedelta(hours=5, minutes=30))
                 ft = parse_ts(f.get("fltm"), f.get("exch_tm"), f.get("norentm"))
                 if not ft:
                     # Fallback if only trade_day is known
-                    day_str = f.get("_day") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    day_str = f.get("_day") or datetime.now(_ist).strftime("%Y-%m-%d")
                     ft = datetime.strptime(f"{day_str} 09:15:00", "%Y-%m-%d %H:%M:%S")
+                ft = ft.replace(tzinfo=_ist) if ft.tzinfo is None else ft.astimezone(_ist)
                 actual_trade_day = ft.strftime("%Y-%m-%d")
                 if not row:
                     row = Fill(

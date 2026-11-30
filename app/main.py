@@ -18,6 +18,7 @@ import httpx
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -2152,6 +2153,433 @@ async def get_overview_financial_summary_diagnostics(_=Depends(admin_only)):
     return FIN_SUMMARY.get_diagnostics()
 
 
+_NOREN_OPT_RE = re.compile(
+    r"^(?P<u>[A-Z0-9&]+?)(?P<d>\d{2})(?P<m>JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?P<y>\d{2})(?P<o>[CP])(?P<k>\d+(?:\.\d+)?)$"
+)
+_NOREN_FUT_RE = re.compile(
+    r"^(?P<u>[A-Z0-9&]+?)(?P<d>\d{2})(?P<m>JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?P<y>\d{2})(?:F|FUT)$"
+)
+
+
+def _fmt_strike_clean(val: Any) -> str:
+    if val is None or val == "":
+        return ""
+    try:
+        f = float(val)
+        if f <= 0:
+            return ""
+        return str(int(f)) if f == int(f) else f"{f:g}"
+    except Exception:
+        return str(val).strip()
+
+
+def _parse_pos_instrument_and_expiry(
+    tsym: str,
+    exch: str,
+    row_exd: Any,
+    sec_info: Optional[dict],
+) -> Tuple[str, Optional[str]]:
+    """Resolve clean instrument label and exact YYYY-MM-DD expiry date for a PositionBook row."""
+    t_up = (tsym or "").strip().upper()
+    exch_u = (exch or "").strip().upper()
+
+    # 1. Exact expiry priority: GetSecurityInfo DB/API -> PositionBook exd -> explicit DDMMMYY in Noren tsym
+    exd_iso = (
+        engine.normalize_expiry_date((sec_info or {}).get("exd") or (sec_info or {}).get("expiry_date"))
+        or engine.normalize_expiry_date(row_exd)
+    )
+
+    m_opt = _NOREN_OPT_RE.match(t_up)
+    m_fut = _NOREN_FUT_RE.match(t_up) if not m_opt else None
+
+    if not exd_iso and (m_opt or m_fut):
+        g = (m_opt or m_fut).groupdict()
+        mm = engine.MONTHS.get(g["m"])
+        if mm:
+            try:
+                exd_iso = date(2000 + int(g["y"]), mm, int(g["d"])).isoformat()
+            except ValueError:
+                exd_iso = None
+
+    # 2. Clean instrument label (e.g. "NIFTY 24850 PE", "NIFTY FUT", "RELIANCE EQ")
+    if m_opt:
+        g = m_opt.groupdict()
+        opt = "CE" if g["o"] == "C" else "PE"
+        sk = _fmt_strike_clean(g["k"])
+        inst_label = f"{g['u']} {sk} {opt}".strip()
+    elif m_fut:
+        g = m_fut.groupdict()
+        inst_label = f"{g['u']} FUT"
+    else:
+        parsed = engine.parse_instrument(t_up) or {}
+        ptype = parsed.get("type") or ""
+        und = (sec_info or {}).get("underlying") or parsed.get("underlying") or t_up
+        if ptype == "OPT":
+            sk = _fmt_strike_clean(parsed.get("strike"))
+            inst_label = f"{und} {sk} {parsed.get('opt') or ''}".strip()
+        elif ptype == "FUT":
+            inst_label = f"{und} FUT"
+        elif ptype == "EQ" or exch_u in ("NSE", "BSE"):
+            inst_label = f"{und} EQ"
+        else:
+            s_opt = str((sec_info or {}).get("opt_type") or "").upper()
+            s_sk = _fmt_strike_clean((sec_info or {}).get("strike"))
+            s_it = str((sec_info or {}).get("instrument_type") or "").upper()
+            if s_opt in ("CE", "PE") and s_sk:
+                inst_label = f"{und} {s_sk} {s_opt}"
+            elif "FUT" in s_it:
+                inst_label = f"{und} FUT"
+            elif s_it == "EQ":
+                inst_label = f"{und} EQ"
+            else:
+                inst_label = und or t_up
+
+    return inst_label, exd_iso
+
+
+def _to_dec_opt(val: Any) -> Optional[Decimal]:
+    if val is None or val == "":
+        return None
+    try:
+        d = Decimal(str(val).strip())
+        return d if d.is_finite() else None
+    except Exception:
+        return None
+
+
+def _build_position_breakdown_item(
+    row: dict,
+    kind: str,
+    acc_id: str,
+    acc_name: str,
+    sec_info_map: Dict[Tuple[str, str], Dict[str, Any]],
+) -> dict:
+    """Build a single normalized position row for the Overview Realized P&L / Unrealized MTM modal."""
+    exch = str(row.get("exch") or "NFO").strip().upper()
+    token = str(row.get("token") or "").strip()
+    tsym = str(row.get("tsym") or "").strip()
+    prd = str(row.get("prd") or row.get("product") or "").strip().upper()
+
+    sec_info = sec_info_map.get((exch, token)) if token else None
+    inst_label, exd_iso = _parse_pos_instrument_and_expiry(tsym, exch, row.get("exd"), sec_info)
+
+    netqty = _to_dec_opt(row.get("netqty")) or Decimal("0")
+    daybuyqty = _to_dec_opt(row.get("daybuyqty")) or Decimal("0")
+    daysellqty = _to_dec_opt(row.get("daysellqty")) or Decimal("0")
+    cfbuyqty = _to_dec_opt(row.get("cfbuyqty")) or Decimal("0")
+    cfsellqty = _to_dec_opt(row.get("cfsellqty")) or Decimal("0")
+    tot_buy_q = cfbuyqty + daybuyqty
+    tot_sell_q = cfsellqty + daysellqty
+    booked_qty = min(tot_buy_q, tot_sell_q)
+
+    netavgprc = _to_dec_opt(row.get("netavgprc"))
+    netupldprc = _to_dec_opt(row.get("netupldprc"))
+    upldprc = _to_dec_opt(row.get("upldprc"))
+    buy_avg = (
+        _to_dec_opt(row.get("totbuyavgprc"))
+        or _to_dec_opt(row.get("daybuyavgprc"))
+        or _to_dec_opt(row.get("cfbuyavgprc"))
+        or upldprc
+    )
+    sell_avg = (
+        _to_dec_opt(row.get("totsellavgprc"))
+        or _to_dec_opt(row.get("daysellavgprc"))
+        or _to_dec_opt(row.get("cfsellavgprc"))
+    )
+
+    if netqty != Decimal("0"):
+        act_avg = netavgprc if (netavgprc is not None and netavgprc != Decimal("0")) else (
+            netupldprc or upldprc or (buy_avg if netqty > 0 else sell_avg) or Decimal("0")
+        )
+    else:
+        act_avg = (
+            netavgprc if (netavgprc is not None and netavgprc != Decimal("0"))
+            else (buy_avg or sell_avg or upldprc or Decimal("0"))
+        )
+
+    lp = _to_dec_opt(row.get("lp"))
+    booked_pnl = _to_dec_opt(row.get("booked_pnl"))
+    open_mtm = _to_dec_opt(row.get("open_mtm"))
+    if booked_pnl is None or open_mtm is None:
+        r_bk, r_om = compute_mynt_position_row_pnl(row)
+        if booked_pnl is None:
+            booked_pnl = r_bk if r_bk is not None else (_to_dec_opt(row.get("rpnl")) or Decimal("0"))
+        if open_mtm is None:
+            open_mtm = r_om if r_om is not None else (_to_dec_opt(row.get("urmtom")) or Decimal("0"))
+
+    qty_display = netqty if kind == "unrealized" else (booked_qty if booked_qty > 0 else netqty)
+    pnl_val = open_mtm if kind == "unrealized" else booked_pnl
+
+    return {
+        "account_id": acc_id,
+        "account_name": acc_name,
+        "position_name": tsym,
+        "exch": exch,
+        "prd": prd,
+        "token": token,
+        "instrument": inst_label,
+        "expiry": exd_iso,
+        "qty": float(qty_display),
+        "netqty": float(netqty),
+        "booked_qty": float(booked_qty),
+        "act_avg": float(engine._q2(act_avg)) if act_avg is not None else 0.0,
+        "buy_avg": float(engine._q2(buy_avg)) if buy_avg is not None else None,
+        "sell_avg": float(engine._q2(sell_avg)) if sell_avg is not None else None,
+        "lp": float(engine._q2(lp)) if lp is not None else None,
+        "pnl": float(engine._q2(pnl_val)),
+        "booked_pnl": float(engine._q2(booked_pnl)),
+        "open_mtm": float(engine._q2(open_mtm)),
+        "live_feed": bool(row.get("live_feed", False)),
+    }
+
+
+@app.get("/api/overview/positions-breakdown")
+async def get_overview_positions_breakdown(
+    account_id: str,
+    kind: str = "realized",
+    date_str: Optional[str] = None,
+    user=Depends(current_user),
+):
+    """Strictly read-only endpoint returning the exact positions contributing to
+    Overview's Realized P&L or Unrealized MTM box for the chosen account (or __ALL__)."""
+    aid = (account_id or "").strip()
+    if not aid:
+        raise HTTPException(400, "account_id is required")
+    kind_norm = (kind or "realized").strip().lower()
+    if kind_norm not in ("realized", "unrealized"):
+        raise HTTPException(400, "kind must be 'realized' or 'unrealized'")
+
+    today_ist_str = now_ist().date().isoformat()
+    target_date = (date_str or today_ist_str).strip()
+
+    # Historical date: return trades recorded on that date for the chosen account(s)
+    if target_date != today_ist_str:
+        all_acc = await DB.get_all_accounts_async()
+        scope = await _user_allowed_scope_async(user)
+        if scope is not None:
+            all_acc = [a for a in all_acc if a.get("id") in scope["accounts"]]
+        if aid != "__ALL__":
+            acc = next((a for a in all_acc if a.get("id") == aid), None)
+            if not acc:
+                raise HTTPException(404, f"Account '{aid}' not found")
+            target_accs = [acc]
+            acc_name = acc.get("name") or aid
+        else:
+            target_accs = all_acc
+            acc_name = "All accounts (combined)"
+        allowed_ids = {a["id"] for a in target_accs}
+        acc_name_map = {a["id"]: (a.get("name") or a["id"]) for a in target_accs}
+        trades = await DB._all_trades(from_date=target_date, limit=5000)
+        rows_out = []
+        tot_pnl = Decimal("0")
+        for t in trades:
+            if t.get("account") not in allowed_ids:
+                continue
+            t_dt = t.get("exitDate") or t.get("date") or ""
+            if t_dt != target_date and t.get("date") != target_date:
+                continue
+            is_open = bool(t.get("open"))
+            if kind_norm == "unrealized" and not is_open:
+                continue
+            if kind_norm == "realized" and is_open:
+                continue
+            p_val = _to_dec_opt(t.get("pnl")) or Decimal("0")
+            tot_pnl += p_val
+            tsym = str(t.get("tsym") or t.get("symbol") or "").strip()
+            exch = str(t.get("exch") or "NFO").strip().upper()
+            inst_label, exd_iso = _parse_pos_instrument_and_expiry(tsym, exch, t.get("expiry"), None)
+            qty_v = float(t.get("qty") or (float(t.get("lots") or 0) * float(t.get("lotSize") or 1)))
+            if str(t.get("side") or "").upper() == "SELL" and kind_norm == "unrealized":
+                qty_v = -abs(qty_v)
+            rows_out.append({
+                "account_id": t.get("account") or "",
+                "account_name": acc_name_map.get(t.get("account") or "", t.get("account") or ""),
+                "position_name": tsym,
+                "exch": exch,
+                "prd": str(t.get("product") or "").upper(),
+                "token": str(t.get("token") or ""),
+                "instrument": inst_label,
+                "expiry": exd_iso or engine.normalize_expiry_date(t.get("expiry")),
+                "qty": qty_v,
+                "netqty": qty_v if is_open else 0.0,
+                "booked_qty": 0.0 if is_open else qty_v,
+                "act_avg": float(t.get("entry") or 0.0),
+                "buy_avg": float(t.get("entry") or 0.0),
+                "sell_avg": float(t.get("exit") or 0.0),
+                "lp": float(t.get("exit") or 0.0),
+                "pnl": float(engine._q2(p_val)),
+                "booked_pnl": 0.0 if is_open else float(engine._q2(p_val)),
+                "open_mtm": float(engine._q2(p_val)) if is_open else 0.0,
+                "live_feed": False,
+            })
+        rows_out.sort(key=lambda r: abs(r["pnl"]), reverse=True)
+        return {
+            "account_id": aid,
+            "account_name": acc_name,
+            "kind": kind_norm,
+            "date": target_date,
+            "status": "HISTORICAL",
+            "last_updated_ist": None,
+            "total_pnl": float(engine._q2(tot_pnl)),
+            "positions": rows_out,
+        }
+
+    # TODAY — Single Account: use exact live FIN_SUMMARY rows (matching Overview card to the paisa)
+    if aid != "__ALL__":
+        acc = await DB.get_account_async(aid)
+        if not acc:
+            raise HTTPException(404, f"Account '{aid}' not found")
+        await _assert_user_can_access_account(user, acc)
+
+        bd = await FIN_SUMMARY.get_positions_breakdown(
+            acc=acc,
+            user_id=user.get("user", "unknown"),
+            force=False,
+            ensure_ws_cb=_ensure_account_ws_stream if CFG.RUN_WORKER_IN_PROCESS else None,
+        )
+        summary = bd["summary"]
+        raw_rows = bd["rows"]
+
+        # Resolve exact broker expiry dates via fast in-memory/DB cache (+ GetSecurityInfo fallback)
+        tok, uid = None, None
+        try:
+            tok = await token_for_account_async(aid)
+            uid = (acc.get("zebu_uid") or "").strip().upper() or aid
+        except Exception:
+            pass
+        sec_info_map = await resolve_instruments_security_info_async(
+            tok, uid, acc.get("proxy_url") or None, [], raw_rows
+        )
+
+        acc_name = acc.get("name") or aid
+        filtered: List[dict] = []
+        tot_pnl = Decimal("0")
+        for r in raw_rows:
+            item = _build_position_breakdown_item(r, kind_norm, aid, acc_name, sec_info_map)
+            if kind_norm == "unrealized":
+                if item["netqty"] == 0 and item["open_mtm"] == 0:
+                    continue
+            else:
+                has_activity = (
+                    item["booked_pnl"] != 0
+                    or (item["netqty"] == 0 and item["booked_qty"] > 0)
+                )
+                if not has_activity:
+                    continue
+            tot_pnl += Decimal(str(item["pnl"]))
+            filtered.append(item)
+
+        filtered.sort(key=lambda x: abs(x["pnl"]), reverse=True)
+        return {
+            "account_id": aid,
+            "account_name": acc_name,
+            "kind": kind_norm,
+            "date": target_date,
+            "status": summary.get("status") or "LIVE",
+            "last_updated_ist": summary.get("last_feed_ist") if (kind_norm == "unrealized" and summary.get("mtm", {}).get("live_feed")) else summary.get("last_updated_ist"),
+            "live_feed": bool(kind_norm == "unrealized" and summary.get("mtm", {}).get("live_feed")),
+            "total_pnl": float(engine._q2(tot_pnl)),
+            "positions": filtered,
+        }
+
+    # TODAY — All Accounts (combined): use exact same latest_batch + UID dedup as Overview All-Accounts card
+    all_acc = await DB.get_all_accounts_async()
+    scope = await _user_allowed_scope_async(user)
+    if scope is not None:
+        all_acc = [a for a in all_acc if a.get("id") in scope["accounts"]]
+
+    all_positions = await DB.get_positions_async()
+    today_ist_date = now_ist().date()
+    today_pos_by_acc: Dict[str, List[Tuple[datetime, dict]]] = {}
+    for pos in all_positions:
+        p_aid = pos.get("account")
+        upd_raw = pos.get("updated_at")
+        if not p_aid or not upd_raw:
+            continue
+        try:
+            upd_dt = datetime.fromisoformat(str(upd_raw).replace("Z", "+00:00"))
+            if upd_dt.tzinfo is None:
+                upd_dt = upd_dt.replace(tzinfo=timezone.utc)
+            if upd_dt.astimezone(IST).date().isoformat() != today_ist_str:
+                continue
+        except Exception:
+            continue
+        parsed_inst = engine.parse_instrument(str(pos.get("tsym") or ""))
+        if parsed_inst and parsed_inst.get("expiry") and parsed_inst["expiry"] < today_ist_date:
+            continue
+        today_pos_by_acc.setdefault(p_aid, []).append((upd_dt, pos))
+
+    seen_uid_keys: set[str] = set()
+    collected_rows: List[Tuple[dict, str, str]] = []
+    latest_upd_dt: Optional[datetime] = None
+
+    for a in all_acc:
+        dkey = (a.get("zebu_uid") or a.get("id") or "").strip().upper()
+        if dkey in seen_uid_keys:
+            continue
+        seen_uid_keys.add(dkey)
+        p_aid = a["id"]
+        items = today_pos_by_acc.get(p_aid)
+        if not items:
+            continue
+        max_upd = max(dt for dt, _ in items)
+        if latest_upd_dt is None or max_upd > latest_upd_dt:
+            latest_upd_dt = max_upd
+        latest_batch = [(dt, pos) for dt, pos in items if (max_upd - dt).total_seconds() <= 5.0]
+        seen_pos_keys: set[str] = set()
+        for dt, pos in latest_batch:
+            ckey = f"{str(pos.get('exch') or 'NFO').upper()}|{str(pos.get('tsym') or '').strip()}|{str(pos.get('product') or 'MIS').upper()}"
+            if ckey in seen_pos_keys:
+                continue
+            seen_pos_keys.add(ckey)
+            raw_p = pos.get("raw_payload") if isinstance(pos.get("raw_payload"), dict) else {}
+            merged = dict(raw_p)
+            merged.setdefault("exch", pos.get("exch") or "NFO")
+            merged.setdefault("tsym", pos.get("tsym") or "")
+            merged.setdefault("prd", pos.get("product") or "")
+            merged.setdefault("netqty", pos.get("net_qty") or 0)
+            merged.setdefault("lp", pos.get("ltp") if pos.get("ltp") is not None else raw_p.get("lp"))
+            if "rpnl" not in merged:
+                merged["rpnl"] = pos.get("realized_pnl") or 0
+            if "urmtom" not in merged:
+                merged["urmtom"] = pos.get("unrealized_pnl") or 0
+            collected_rows.append((merged, p_aid, a.get("name") or p_aid))
+
+    sec_info_map = await resolve_instruments_security_info_async(
+        None, None, None, [], [r for r, _, _ in collected_rows]
+    )
+
+    filtered_all: List[dict] = []
+    tot_pnl_all = Decimal("0")
+    for raw_r, p_aid, p_aname in collected_rows:
+        item = _build_position_breakdown_item(raw_r, kind_norm, p_aid, p_aname, sec_info_map)
+        if kind_norm == "unrealized":
+            if item["netqty"] == 0 and item["open_mtm"] == 0:
+                continue
+        else:
+            has_activity = (
+                item["booked_pnl"] != 0
+                or (item["netqty"] == 0 and item["booked_qty"] > 0)
+            )
+            if not has_activity:
+                continue
+        tot_pnl_all += Decimal(str(item["pnl"]))
+        filtered_all.append(item)
+
+    filtered_all.sort(key=lambda x: abs(x["pnl"]), reverse=True)
+    return {
+        "account_id": "__ALL__",
+        "account_name": "All accounts (combined)",
+        "kind": kind_norm,
+        "date": target_date,
+        "status": "LIVE",
+        "last_updated_ist": latest_upd_dt.astimezone(IST).strftime("%d %b %Y, %H:%M:%S IST") if latest_upd_dt else None,
+        "live_feed": False,
+        "total_pnl": float(engine._q2(tot_pnl_all)),
+        "positions": filtered_all,
+    }
+
+
 _FUNDS_CACHE: Dict[str, Dict[str, Any]] = {}
 _FUNDS_CACHE_MONO: Dict[str, float] = {}
 _FUNDS_LAST_VERIFIED: Dict[str, Dict[str, Any]] = {}
@@ -3037,8 +3465,12 @@ async def connect_zebu_quickauth(aid: str, request: Request, _=Depends(admin_onl
     _FUNDS_CACHE_MONO.clear()
 
     sync_result = None
+    sync_task = asyncio.create_task(poll_account_async(acc, now_ist(), reconcile_today=True, force=True))
     try:
-        sync_result = await poll_account_async(acc, now_ist(), reconcile_today=True, force=True)
+        sync_result = await asyncio.wait_for(asyncio.shield(sync_task), timeout=10.0)
+    except asyncio.TimeoutError:
+        sync_result = "syncing_in_background"
+        log.info(f"Initial sync for {aid} continuing in background after 10s so connect responds promptly")
     except Exception as e:
         sync_result = f"error: {str(e)[:200]}"
         log.warning(f"Post-QuickAuth initial sync warning for {aid}: {e}")

@@ -119,6 +119,7 @@ class ValidatedPositionSnapshot:
     total_mtm: Optional[Decimal] = None
     open_positions: Dict[str, OpenPositionState] = field(default_factory=dict)
     raw_audit_rows: List[dict] = field(default_factory=list)
+    position_rows: List[dict] = field(default_factory=list)
 
 
 def compute_mynt_position_row_pnl(row: dict) -> Tuple[Optional[Decimal], Optional[Decimal]]:
@@ -281,6 +282,7 @@ def validate_and_aggregate_position_book(
 
     open_positions: Dict[str, OpenPositionState] = {}
     audit_rows: List[dict] = []
+    position_rows: List[dict] = []
     req_time: Optional[str] = None
 
     for idx, row in enumerate(raw_payload):
@@ -385,6 +387,42 @@ def validate_and_aggregate_position_book(
         if row_tot_mtm is not None and mtm_valid:
             total_mtm_sum += row_tot_mtm
 
+        # Detailed per-position breakdown row (exact broker values for Overview drill-down)
+        _daybuy_q = _parse_decimal_strict(row.get("daybuyqty")) or Decimal("0")
+        _daysell_q = _parse_decimal_strict(row.get("daysellqty")) or Decimal("0")
+        _cfbuy_q = _parse_decimal_strict(row.get("cfbuyqty")) or Decimal("0")
+        _cfsell_q = _parse_decimal_strict(row.get("cfsellqty")) or Decimal("0")
+        position_rows.append({
+            "key": canon_key,
+            "exch": exch,
+            "token": token,
+            "tsym": tsym,
+            "dname": str(row.get("dname") or "").strip(),
+            "instname": str(row.get("instname") or "").strip(),
+            "exd": str(row.get("exd") or "").strip(),
+            "prd": prd,
+            "netqty": str(netqty_dec if netqty_dec is not None else Decimal("0")),
+            "daybuyqty": str(_daybuy_q),
+            "daysellqty": str(_daysell_q),
+            "cfbuyqty": str(_cfbuy_q),
+            "cfsellqty": str(_cfsell_q),
+            "netavgprc": str(netavgprc_dec) if netavgprc_dec is not None else None,
+            "netupldprc": str(_parse_decimal_strict(row.get("netupldprc"))) if _parse_decimal_strict(row.get("netupldprc")) is not None else None,
+            "upldprc": str(_parse_decimal_strict(row.get("upldprc"))) if _parse_decimal_strict(row.get("upldprc")) is not None else None,
+            "totbuyavgprc": str(_parse_decimal_strict(row.get("totbuyavgprc"))) if _parse_decimal_strict(row.get("totbuyavgprc")) is not None else None,
+            "totsellavgprc": str(_parse_decimal_strict(row.get("totsellavgprc"))) if _parse_decimal_strict(row.get("totsellavgprc")) is not None else None,
+            "daybuyavgprc": str(_parse_decimal_strict(row.get("daybuyavgprc"))) if _parse_decimal_strict(row.get("daybuyavgprc")) is not None else None,
+            "daysellavgprc": str(_parse_decimal_strict(row.get("daysellavgprc"))) if _parse_decimal_strict(row.get("daysellavgprc")) is not None else None,
+            "cfbuyavgprc": str(_parse_decimal_strict(row.get("cfbuyavgprc"))) if _parse_decimal_strict(row.get("cfbuyavgprc")) is not None else None,
+            "cfsellavgprc": str(_parse_decimal_strict(row.get("cfsellavgprc"))) if _parse_decimal_strict(row.get("cfsellavgprc")) is not None else None,
+            "lp": str(lp_dec) if lp_dec is not None else None,
+            "prcftr": str(prcftr_dec) if prcftr_dec is not None else "1",
+            "rpnl": str(_quantize_money(rpnl_dec)) if rpnl_dec is not None else None,
+            "urmtom": str(_quantize_money(urmtom_dec)) if urmtom_dec is not None else None,
+            "booked_pnl": str(_quantize_money(row_pos_pnl)) if row_pos_pnl is not None else (str(_quantize_money(rpnl_dec)) if rpnl_dec is not None else "0.00"),
+            "open_mtm": str(_quantize_money(row_tot_mtm)) if row_tot_mtm is not None else (str(_quantize_money(urmtom_dec)) if urmtom_dec is not None else "0.00"),
+        })
+
         # Track open positions (netqty != 0) for live WebSocket Touchline MTM updates
         if netqty_dec is not None and netqty_dec != Decimal("0"):
             scrip_key = f"{exch}|{token}" if token else ""
@@ -425,6 +463,7 @@ def validate_and_aggregate_position_book(
         total_mtm=_quantize_money(total_mtm_sum) if (realized_valid and mtm_valid) else None,
         open_positions=open_positions,
         raw_audit_rows=audit_rows,
+        position_rows=position_rows,
     )
 
 
@@ -995,6 +1034,38 @@ class FinancialSummaryService:
             "error_type": None,
             "cache_hit": cache_hit,
             "latency_ms": entry.last_latency_ms,
+        }
+
+    async def get_positions_breakdown(
+        self,
+        acc: dict,
+        user_id: str,
+        force: bool = False,
+        ensure_ws_cb: Optional[Callable[[dict, str, str], Coroutine[Any, Any, None]]] = None,
+    ) -> dict:
+        """Returns the exact per-position rows backing Realized P&L & Unrealized MTM for an account,
+        including live WebSocket Touchline LTP & live MTM when active."""
+        summary = await self.get_summary(acc=acc, user_id=user_id, force=force, ensure_ws_cb=ensure_ws_cb)
+        entry = self.get_entry_for_account(acc["id"])
+        snap = entry.last_verified if entry else None
+        rows: List[dict] = []
+        if snap and snap.position_rows:
+            feed_stale = self._is_feed_stale(entry) if entry else True
+            use_live_ws = bool(entry and entry.live_mtm_override is not None and not feed_stale)
+            for base in snap.position_rows:
+                item = dict(base)
+                ckey = item.get("key") or ""
+                if use_live_ws and ckey in snap.open_positions:
+                    pos = snap.open_positions[ckey]
+                    if pos.lp is not None:
+                        item["lp"] = str(pos.lp)
+                    if pos.live_urmtom is not None:
+                        item["open_mtm"] = str(_quantize_money(pos.live_urmtom))
+                        item["live_feed"] = True
+                rows.append(item)
+        return {
+            "summary": summary,
+            "rows": rows,
         }
 
     def get_diagnostics(self) -> dict:

@@ -301,13 +301,21 @@ function clearAllNotifications(){
   updateNotifBellBadge();
   if(NOTIF_MODAL_OPEN) _renderNotificationsModalContent();
 }
+function _notifAccountKey(text){
+  const m = String(text || '').match(/^Live Zebu \(([^)]+)\):/i);
+  return m ? m[1].trim().toUpperCase() : '__GLOBAL__';
+}
 function toast(msg){
   const t = $('#toast');
   if(t){ clearTimeout(t._h); t.style.display = 'none'; }
   const text = String(msg || '').trim();
   if(!text) return;
+  const accKey = _notifAccountKey(text);
+  const lastForAcc = NOTIFICATIONS.find(n => n && (n.acc_key || _notifAccountKey(n.msg)) === accKey);
+  if(lastForAcc && lastForAcc.msg === text) return;
   NOTIFICATIONS.unshift({
     id: uid('N'),
+    acc_key: accKey,
     msg: text,
     time_ist: _nowIstNotifStr(),
     read: NOTIF_MODAL_OPEN,
